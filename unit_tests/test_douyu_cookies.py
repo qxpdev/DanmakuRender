@@ -1,7 +1,7 @@
 """斗鱼取流 cookies 支持：解析归一化 + 只让取流请求带 cookies + 登录态走 JSEngine 取流分支。
 
 对应改动：``DMR/LiveAPI/douyu.py``（用户要求：斗鱼取流时带上 cookies，拿到原画 + expire=0；
-**开播判断/房间信息不带 cookies** —— 因此 cookies 不写入 session，只在取流请求上显式携带）。
+登录取流使用独立会话，开播判断和房间信息保持匿名）。
 全部用例**不联网**（用假 session 记录请求），也不需要真实直播间。
 """
 from __future__ import annotations
@@ -10,6 +10,8 @@ import json
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from unit_tests.support import DMRTestCase  # noqa: F401  (完成 sys.path / 日志静音设置)
 
@@ -23,16 +25,18 @@ from DMR.LiveAPI.douyu import (
 
 
 class FakeResponse:
-    def __init__(self, payload):
+    def __init__(self, payload, status_code):
         self.payload = payload
         self.text = json.dumps(payload)
-        self.status_code = 200
+        self.status_code = status_code
 
     def json(self):
         return self.payload
 
     def raise_for_status(self):
-        return None
+        if self.status_code >= 400:
+            from requests import HTTPError
+            raise HTTPError(f"HTTP {self.status_code}")
 
 
 class FakeSession:
@@ -43,15 +47,16 @@ class FakeSession:
 
         self.cookies = requests.cookies.RequestsCookieJar()
         self.payload = payload
+        self.status_code = 200
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append(("GET", url, kwargs))
-        return FakeResponse(self.payload)
+        return FakeResponse(self.payload, self.status_code)
 
     def post(self, url, **kwargs):
         self.calls.append(("POST", url, kwargs))
-        return FakeResponse(self.payload)
+        return FakeResponse(self.payload, self.status_code)
 
     def close(self):
         return None
@@ -83,6 +88,7 @@ def make_api(cookies_value=DOUYU_DEFAULT_COOKIES, use_login=False, payload=None)
     api.fake_headers = {}
     api.stream_headers = {}
     api.sess = FakeSession(payload or PLAY_INFO)
+    api._douyu__watch_session = FakeSession(payload or PLAY_INFO)
     api._douyu__js_runable = True
     api._douyu__use_login_cookies = use_login
     api._douyu__watch_cookies = {}
@@ -192,14 +198,15 @@ class TestCookieScope(DMRTestCase):
         self.assertEqual(api._douyu__watch_cookies, {})
         self.assertFalse(api._douyu__use_login_cookies)
 
-    def test_default_path_when_not_configured(self):
+    def test_default_path_when_omitted_and_none_disables_cookies(self):
         api = make_api(cookies_value=None)
         api.get_web_play_info = lambda *a, **kw: PLAY_INFO["data"]
-        api.get_stream_urls()  # 不传参数 → 使用默认路径
-        # 本机若存在该文件则会带上 cookies；不存在则保持无登录模式
-        expected = load_cookies(DOUYU_DEFAULT_COOKIES)
-        self.assertEqual(api._douyu__watch_cookies, expected)
-        self.assertEqual(api._douyu__use_login_cookies, bool(expected))
+        with patch("DMR.LiveAPI.douyu.load_cookies", return_value={"acf_uid": "test"}) as load:
+            api.get_stream_urls()
+            self.assertTrue(api._douyu__use_login_cookies)
+            api.get_stream_urls(douyu_watch_cookies=None)
+            self.assertFalse(api._douyu__use_login_cookies)
+            load.assert_called_once_with(DOUYU_DEFAULT_COOKIES)
 
     def test_cookies_never_leak_into_onair_or_room_info(self):
         """取流前后调用 onair()/get_info()，发出的 betard 请求都必须不带 cookies。"""
@@ -264,7 +271,7 @@ class TestLoginUsesJsSignedEndpoint(DMRTestCase):
         api._douyu__watch_cookies = {"dy_did": "abc", "acf_uid": "42"}
         api.get_web_play_info(api.rid, dict(api._douyu__req_query))
 
-        method, url, kwargs = api.sess.calls[-1]
+        method, url, kwargs = api._douyu__watch_session.calls[-1]
         self.assertEqual(method, "POST")
         self.assertIn(f"https://{DOUYU_WEB_DOMAIN}/lapi/live/getH5Play/{api.rid}", url)
         self.assertNotIn("getH5PlayV1", url)
@@ -272,8 +279,136 @@ class TestLoginUsesJsSignedEndpoint(DMRTestCase):
         self.assertEqual(kwargs["data"]["auth"], "A")
         # 登录 cookies 挂在这条取流请求上
         self.assertEqual(kwargs["cookies"], {"dy_did": "abc", "acf_uid": "42"})
-        self.assertEqual(api.sess.request_cookies(-1), {"dy_did": "abc", "acf_uid": "42"})
+        self.assertEqual(api._douyu__watch_session.request_cookies(), {"dy_did": "abc", "acf_uid": "42"})
         self.assertEqual(api._douyu__calls[0][0], "sign")
+
+    def test_cookie_file_replaces_and_clears_login_on_next_stream_lookup(self):
+        api = self._prepare(use_login=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cookies.json"
+            path.write_text('{"acf_uid": "old"}', encoding="utf-8")
+            api.get_stream_urls(douyu_watch_cookies=str(path))
+            self.assertEqual(api._douyu__watch_session.request_cookies(), {"acf_uid": "old"})
+
+            path.write_text('{"acf_uid": "new"}', encoding="utf-8")
+            api.get_stream_urls(douyu_watch_cookies=str(path))
+            self.assertEqual(api._douyu__watch_session.request_cookies(), {"acf_uid": "new"})
+
+            for invalid in (None, '{"acf_uid":', 'acf_uid=synthetic; malformed', '{}'):
+                with self.subTest(invalid=invalid):
+                    path.write_text('{"acf_uid": "old"}', encoding="utf-8")
+                    api.get_stream_urls(douyu_watch_cookies=str(path))
+                    if invalid is None:
+                        path.unlink()
+                    else:
+                        path.write_text(invalid, encoding="utf-8")
+                    api.get_stream_urls(douyu_watch_cookies=str(path))
+                    self.assertIn("getH5PlayV1", api.sess.calls[-1][1])
+                    self.assertEqual(api.sess.request_cookies(), {})
+
+            path.write_text('{"acf_uid": "old"}', encoding="utf-8")
+            api.get_stream_urls(douyu_watch_cookies=str(path))
+            api.get_stream_urls(douyu_watch_cookies="None")
+            self.assertIn("getH5PlayV1", api.sess.calls[-1][1])
+            self.assertEqual(api.sess.request_cookies(), {})
+
+    def test_recording_cookies_are_scoped_to_the_https_douyu_request(self):
+        from requests import Request
+
+        api = self._prepare(use_login=False)
+        api.get_stream_urls(douyu_watch_cookies="acf_uid=synthetic")
+        cookies = api._douyu__watch_session.calls[-1][2]["cookies"]
+        for url, expected in (
+            ("https://www.douyu.com/", "acf_uid=synthetic"),
+            ("http://www.douyu.com/", None),
+            ("https://example.invalid/", None),
+        ):
+            with self.subTest(url=url):
+                request = Request("GET", url, cookies=cookies).prepare()
+                self.assertEqual(request.headers.get("Cookie"), expected)
+
+    def test_response_cookies_are_isolated_and_cleared_before_next_lookup(self):
+        from email.message import Message
+        from types import SimpleNamespace
+
+        from requests import Response, Session
+        from requests.adapters import BaseAdapter
+
+        sent = []
+
+        class InMemoryDouyu(BaseAdapter):
+            def send(self, request, **kwargs):
+                sent.append(request.headers.get("Cookie"))
+                headers = Message()
+                if "/betard/" in request.url:
+                    payload = {"room": {"videoLoop": 0, "show_status": 1}}
+                else:
+                    payload = PLAY_INFO
+                    if "/getH5Play/" in request.url:
+                        headers["Set-Cookie"] = "server_session=synthetic; Path=/; Secure"
+                response = Response()
+                response.status_code = 200
+                response.url = request.url
+                response.request = request
+                response.raw = SimpleNamespace(_original_response=SimpleNamespace(msg=headers))
+                response._content = json.dumps(payload).encode()
+                response._content_consumed = True
+                return response
+
+            def close(self):
+                pass
+
+        api = self._prepare(use_login=False)
+        api.sess = Session()
+        api._douyu__watch_session = Session()
+        adapter = InMemoryDouyu()
+        for session in (api.sess, api._douyu__watch_session):
+            session.mount(f"https://{DOUYU_WEB_DOMAIN}/", adapter)
+
+        api.get_stream_urls(douyu_watch_cookies="acf_uid=old")
+        self.assertEqual(sent[0], "acf_uid=old")
+        sent.clear()
+        self.assertTrue(api.onair())
+        self.assertEqual(sent, [None])
+        sent.clear()
+        api.get_stream_urls(douyu_watch_cookies="acf_uid=new")
+        self.assertEqual(sent[0], "acf_uid=new")
+        sent.clear()
+        api.get_stream_urls(douyu_watch_cookies=None)
+        self.assertEqual(set(sent), {None})
+        self.assertFalse(api._douyu__watch_session.cookies)
+
+    def test_log_messages_do_not_include_cookie_source(self):
+        api = self._prepare(use_login=False)
+        with self.assertLogs("DMR.LiveAPI.douyu", level="WARNING") as logs:
+            api.get_stream_urls(douyu_watch_cookies="{synthetic-secret")
+        self.assertIn("Cookie", "\n".join(logs.output))
+        self.assertNotIn("synthetic-secret", "\n".join(logs.output))
+
+    def test_authenticated_rejection_requests_relogin_without_echoing_response(self):
+        for status, payload in (
+            (401, {"error": 0}),
+            (200, {"error": 1234, "msg": "请重新登录 synthetic-secret"}),
+        ):
+            with self.subTest(status=status):
+                api = self._prepare(use_login=False)
+                api._douyu__watch_session.status_code = status
+                api._douyu__watch_session.payload = payload
+                with self.assertLogs("DMR.LiveAPI.douyu", level="WARNING") as logs:
+                    with self.assertRaisesRegex(RuntimeError, "请重新登录"):
+                        api.get_stream_urls(douyu_watch_cookies="acf_uid=synthetic-secret")
+                self.assertIn("请重新登录", "\n".join(logs.output))
+                self.assertNotIn("synthetic-secret", "\n".join(logs.output))
+
+    def test_non_login_platform_failure_keeps_logged_in_error_distinct(self):
+        api = self._prepare(use_login=False)
+        api._douyu__watch_session.payload = {"error": 126, "msg": "synthetic-secret"}
+        with self.assertLogs("DMR.LiveAPI.douyu", level="WARNING") as logs:
+            with self.assertRaises(RuntimeError):
+                api.get_stream_urls(douyu_watch_cookies="acf_uid=synthetic-secret")
+        self.assertIn("版权原因", "\n".join(logs.output))
+        self.assertNotIn("请重新登录", "\n".join(logs.output))
+        self.assertNotIn("synthetic-secret", "\n".join(logs.output))
 
     def test_anonymous_keeps_v1_endpoint(self):
         api = self._prepare(use_login=False)

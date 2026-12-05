@@ -32,6 +32,20 @@ DOUYU_DEFAULT_COOKIES = ".login_info/douyu_watch_cookies.json"
 logger = logging.getLogger(__name__)
 
 
+class DouyuLoginRequiredError(RuntimeError):
+    pass
+
+
+def _check_login_rejection(response, payload=None):
+    code = payload.get('error', payload.get('code')) if payload else None
+    msg = (payload.get('msg') or payload.get('message')) if payload else None
+    if response.status_code == 401 or code == 401 or (isinstance(msg, str) and re.search(
+        r'未登[录陆]|请(?:先|重新)?登[录陆]|登录(?:态|状态)?(?:已|已经)?(?:过期|失效)|'
+        r'login required|not logged in|session (?:has )?expired', msg, re.IGNORECASE
+    )):
+        raise DouyuLoginRequiredError('斗鱼登录 Cookie 未被平台接受，请重新登录斗鱼并同步 Cookie 文件')
+
+
 def load_cookies(cookies) -> dict:
     '''
     把 cookies 归一化为 {name: value} 字典
@@ -40,29 +54,38 @@ def load_cookies(cookies) -> dict:
                     json 兼容 {'k': 'v'} 与 {'cookie_info': {'cookies': [{'name': .., 'value': ..}]}} 两种结构
     '''
     if isinstance(cookies, dict):
-        return {str(k): str(v) for k, v in cookies.items()}
-    if not isinstance(cookies, str):
+        data = cookies
+    elif isinstance(cookies, str):
+        text = cookies.strip()
+        from_file = bool(text) and not text.startswith('{') and os.path.exists(text)
+        if from_file:
+            with open(text, 'r', encoding='utf-8') as f:
+                text = f.read().strip()
+        if not text:
+            return {}
+        if text.startswith(('{', '[')):
+            data = json.loads(text)
+        elif '=' in text:
+            # 容忍末尾分号，拒绝缺少等号的条目。
+            data = dict(item.strip().split('=', 1) for item in text.split(';') if item.strip())
+        elif from_file:
+            raise ValueError('Cookie 文件内容应为 JSON 或 name=value 文本')
+        else:
+            return {}
+    else:
         raise TypeError(f'不支持的 cookies 类型: {type(cookies).__name__}')
 
-    text = cookies.strip()
-    if text and not text.startswith('{') and os.path.exists(text):
-        with open(text, 'r', encoding='utf-8') as f:
-            text = f.read().strip()
-    if not text:
-        return {}
-
-    if text.startswith('{'):
-        data = json.loads(text)
-        if isinstance(data, dict) and isinstance(data.get('cookie_info'), dict):
-            data = {c['name']: c['value'] for c in data['cookie_info']['cookies']}
-        if not isinstance(data, dict):
-            raise ValueError('cookies json 必须是字典')
-        return {str(k): str(v) for k, v in data.items()}
-
-    # cookies 文本：容忍末尾多余的分号以及不规范的空白
-    if '=' not in text: # 既不是 json 也没有 k=v，说明是写错的路径而不是 cookies
-        return {}
-    return {k: v for k, _, v in (item.strip().partition('=') for item in text.split(';')) if k}
+    if not isinstance(data, dict):
+        raise ValueError('Cookie JSON 必须是字典')
+    if isinstance(data.get('cookie_info'), dict):
+        data = {c['name']: c['value'] for c in data['cookie_info']['cookies']}
+    if any(not isinstance(value, (str, int, float, bool)) for value in data.values()):
+        raise ValueError('Cookie 值必须是字符串或数字')
+    normalized = {str(k): str(v) for k, v in data.items()}
+    if any(not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", name) or
+           re.search(r'[\x00-\x1f\x7f;]', value) for name, value in normalized.items()):
+        raise ValueError('Cookie 名称或值含有无效字符')
+    return normalized
 
 class douyu(BaseAPI):
     fake_headers = BaseAPI._default_header.copy()
@@ -71,6 +94,7 @@ class douyu(BaseAPI):
         self.rid = rid
 
         self.sess = requests.Session()
+        self.__watch_session = requests.Session()
         self.fake_headers['referer'] = f"https://{DOUYU_WEB_DOMAIN}"
         self.stream_headers = self.fake_headers.copy()
         res = self.sess.get('https://m.douyu.com/'+str(rid),timeout=5).text
@@ -82,9 +106,8 @@ class douyu(BaseAPI):
         
         self.__js_runable = True
         self.__use_login_cookies = False
-        # 登录 cookies 只用于取流请求，不写入 session：
-        # 开播判断/房间信息走 betard，必须保持匿名（不带登录态）。
-        self.__watch_cookies = {}
+        # 登录取流使用独立会话，开播判断和房间信息保持匿名。
+        self.__watch_cookies = requests.cookies.RequestsCookieJar()
         self.plugin_msg = f"douyu-{self.rid}"
         self.__req_query = {
             'cdn': 'hw-h5',
@@ -100,6 +123,7 @@ class douyu(BaseAPI):
     
     def __del__(self):
         self.sess.close()
+        self.__watch_session.close()
 
     @staticmethod
     def md5(data):
@@ -157,11 +181,16 @@ class douyu(BaseAPI):
         try:
             import jsengine
             ctx = jsengine.jsengine()
-            js_enc = (
-                self.sess.get(f'https://www.douyu.com/swf_api/homeH5Enc?rids={rid}',
-                                 headers=self.fake_headers,
-                                 cookies=self.__watch_cookies or None) # 取流流程的一部分
-            ).json()['data'][f'room{rid}']
+            session = self.__watch_session if self.__watch_cookies else self.sess
+            rsp = session.get(f'https://www.douyu.com/swf_api/homeH5Enc?rids={rid}',
+                              headers=self.fake_headers,
+                              cookies=self.__watch_cookies or None)
+            if self.__watch_cookies:
+                _check_login_rejection(rsp)
+            payload = rsp.json()
+            if self.__watch_cookies:
+                _check_login_rejection(rsp, payload)
+            js_enc = payload['data'][f'room{rid}']
             js_enc = js_enc.replace('return eval', 'return [strc, vdwdae325w_64we];')
 
             sign_fun, sign_v = ctx.eval(f'{js_enc};ub98484234();') # type: ignore
@@ -174,6 +203,8 @@ class douyu(BaseAPI):
 
             params = parse_qs(ctx.eval(sign_fun))
 
+        except DouyuLoginRequiredError:
+            raise
         except Exception as e:
             logger.exception(f"{self.plugin_msg}: 获取签名参数异常")
             raise e
@@ -197,16 +228,16 @@ class douyu(BaseAPI):
         # 带登录 cookies 时必须走 JSEngine 签名 + www 的 getH5Play：
         # 免 JSEngine 的 V1 接口不认登录态（带 cookies 请求会直接失败），
         # 只有这条路才会按登录用户下发原画（rate=0）与长期有效的流地址（expire=0）。
-        if self.__js_runable and (self.__use_login_cookies or room_id in DouyuUtils.VipRoom):
+        logged_in_request = self.__js_runable and self.__use_login_cookies
+        if self.__js_runable and (logged_in_request or room_id in DouyuUtils.VipRoom):
             s = self.aget_sign(room_id)
-            logger.debug(f"{self.plugin_msg}: JSEngine 签名参数 {s}")
             req_query = {
                 **req_query,
                 **s
             }
-            if self.__use_login_cookies:
+            if logged_in_request:
                 url = f"https://{DOUYU_WEB_DOMAIN}/lapi/live/getH5Play/{room_id}"
-                rsp = self.sess.post(
+                rsp = self.__watch_session.post(
                     url,
                     headers=self.fake_headers,
                     data=req_query,
@@ -221,7 +252,6 @@ class douyu(BaseAPI):
                 )
         else:
             s = DouyuUtils.sign(sign_type="stream", ts=int(time.time()), did=did, rid=room_id)
-            logger.debug(f"{self.plugin_msg}: 免 JSEngine 签名参数 {s}")
             auth_param = {
                 "enc_data": s['key']['enc_data'],
                 "tt": s['ts'],
@@ -240,6 +270,8 @@ class douyu(BaseAPI):
                 data=req_query # 原接口需使用请求体
             )
 
+        if logged_in_request:
+            _check_login_rejection(rsp)
         rsp.raise_for_status()
         play_data = json.loads(rsp.text)
         if not play_data:
@@ -251,7 +283,13 @@ class douyu(BaseAPI):
             elif err == -9:
                 raise RuntimeError("[room_bus_checksevertime] 用户本机时间戳不对")
             elif err == 126:
+                if logged_in_request:
+                    raise RuntimeError("版权原因，该地域不允许播放")
                 raise RuntimeError(f"版权原因，该地域不允许播放：{msg}")
+            elif logged_in_request:
+                _check_login_rejection(rsp, play_data)
+                code = err if type(err) is int else '未知'
+                raise RuntimeError(f"获取斗鱼登录取流信息失败（错误代码 {code}）")
             else:
                 raise RuntimeError(f"获取播放信息错误: code={err}, msg={msg}, raw_obj={play_data}")
         return play_data['data']
@@ -370,34 +408,41 @@ class douyu(BaseAPI):
                         douyu_watch_cookies=DOUYU_DEFAULT_COOKIES,
                         **kwargs) -> str:
 
-        # 取流时带上登录 cookies：斗鱼会按登录态下发原画（rate=0）与长期有效的流地址（expire=0）
-        # 注意：cookies 只保存在实例上、用于取流请求，**不写入 session**，
-        # 因此开播判断/房间信息（betard）始终是匿名的。
+        # 每次取流从当前配置载入 Cookie，清除上一次取流响应设置的 Cookie。
+        self.__watch_session.cookies.clear()
+        self.__watch_cookies = requests.cookies.RequestsCookieJar()
+        self.__use_login_cookies = False
         if isinstance(douyu_watch_cookies, str) and douyu_watch_cookies.strip().lower() == 'none':
             douyu_watch_cookies = None # 与 bilibili 一致：设置为 'None' 表示不登录
-        elif not douyu_watch_cookies:
-            douyu_watch_cookies = DOUYU_DEFAULT_COOKIES
-        if douyu_watch_cookies:
+        if douyu_watch_cookies is not None:
             try:
                 watch_cookies = load_cookies(douyu_watch_cookies)
-            except Exception as e:
-                logger.warning(f"{self.plugin_msg}: cookies 解析失败，将使用无登录模式: {e}")
-                watch_cookies = {}
-            if watch_cookies:
-                self.__watch_cookies = watch_cookies
-                self.__use_login_cookies = True
-                logger.debug(f"{self.plugin_msg}: 取流时使用登录 cookies（原画、expire=0）")
-            elif douyu_watch_cookies == DOUYU_DEFAULT_COOKIES:
-                logger.debug(f"{self.plugin_msg}: 未找到 cookies 文件 {douyu_watch_cookies}，将使用无登录模式")
+            except OSError:
+                logger.warning(f"{self.plugin_msg}: 无法读取斗鱼 Cookie 文件，请检查文件位置和权限。将使用匿名取流")
+            except (TypeError, ValueError, KeyError):
+                logger.warning(f"{self.plugin_msg}: 斗鱼 Cookie 格式无效，请检查配置或重新同步。将使用匿名取流")
             else:
-                logger.warning(f"{self.plugin_msg}: 未从 {douyu_watch_cookies} 读取到 cookies，将使用无登录模式")
+                for name, value in watch_cookies.items():
+                    self.__watch_cookies.set(name, value, domain=DOUYU_WEB_DOMAIN, secure=True)
+                self.__use_login_cookies = bool(self.__watch_cookies)
+                if self.__use_login_cookies:
+                    logger.debug(f"{self.plugin_msg}: 使用斗鱼登录 Cookie 取流")
+                elif douyu_watch_cookies == DOUYU_DEFAULT_COOKIES:
+                    logger.debug(f"{self.plugin_msg}: 默认斗鱼 Cookie 文件缺失或为空，将使用匿名取流")
+                else:
+                    logger.warning(f"{self.plugin_msg}: 未读取到斗鱼 Cookie，请检查文件位置或登录状态。将使用匿名取流")
 
         if stream_cdn == 'vod':
             try:
-                vod_resp = self.sess.get(f'https://www.douyu.com/japi/universe/playback/getVodStream?rid={self.rid}&startTime={int(time.time())}',
-                                         headers=self.fake_headers, cookies=self.__watch_cookies or None, timeout=5)
+                session = self.__watch_session if self.__watch_cookies else self.sess
+                vod_resp = session.get(f'https://www.douyu.com/japi/universe/playback/getVodStream?rid={self.rid}&startTime={int(time.time())}',
+                                       headers=self.fake_headers, cookies=self.__watch_cookies or None, timeout=5)
+                if self.__watch_cookies:
+                    _check_login_rejection(vod_resp)
                 vod_resp.raise_for_status()
                 vod_data = vod_resp.json()
+                if self.__watch_cookies:
+                    _check_login_rejection(vod_resp, vod_data)
                 vod_url = vod_data['data']['timeshiftUrl']
                 return [{
                     'stream_url': vod_url,
@@ -418,6 +463,9 @@ class douyu(BaseAPI):
                     logger.debug(f"{self.plugin_msg}: 回避 scdn 为 {new_cdn}")
                     self.__req_query['cdn'] = new_cdn
                     continue
+            except DouyuLoginRequiredError as e:
+                logger.warning(f"{self.plugin_msg}: {e}")
+                raise
             except Exception as e:
                 logger.warning(f"{self.plugin_msg}: {e}")
 
