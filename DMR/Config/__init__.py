@@ -93,6 +93,17 @@ class Config():
                                 raise ValueError(f'不存在可用的上传目标 {target}.')
                             upload_config = deepcopy(global_upload_args[target])
                             upload_config.update(upload_arg)
+                            if upload_config.get('replay_danmaku_repo'):
+                                download = replay_config['download_args']
+                                if (upload_file_types != 'src_video' or target != 'bilibili'
+                                        or upload_config['engine'] != 'biliwebapi'
+                                        or dltype != 'live' or download.get('sync') or not download.get('danmaku')):
+                                    raise ValueError('回放弹幕自动发布需要开启弹幕的直播录制和 biliwebapi 原视频上传')
+                                dm_type = (download.get('dm_filter') or {}).get('dm_type') or 'danmaku'
+                                template = download.get('dm_template') or {}
+                                if (dm_type not in ('danmaku', ['danmaku']) or template.get('ass_text')
+                                        or template.get('danmaku') not in (None, '', '{CONTENT}')):
+                                    raise ValueError('公开回放弹幕须仅录制普通文字弹幕并使用仅含正文的模板')
                             replay_config['upload_args'][upload_file_types].append(upload_config)
 
             if common_args.get('auto_clean'):

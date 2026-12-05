@@ -14,6 +14,7 @@ import time
 import queue
 import copy
 from dataclasses import asdict, dataclass, field, InitVar
+from functools import partial
 from json import JSONDecodeError
 from os.path import splitext, basename
 from typing import Callable, Dict, Union, Any, List
@@ -28,6 +29,7 @@ import rsa
 from requests.adapters import HTTPAdapter, Retry
 
 from .biliuprs import biliuprs
+from .replay_danmaku import ReplayDanmakuPublisher, read_ass
 
 
 logger = logging.getLogger(__name__)
@@ -268,6 +270,8 @@ class BiliWebApi:
         # 每次上传都重新读取 cookies：上传器实例在池中会被长期复用，
         # 期间 cookies 文件被刷新（重新登录、biliup renew）后必须跟着更新，否则上传失败。
         self.refresh_cookies()
+        replay_repo = kwargs.get('replay_danmaku_repo')
+        publisher = ReplayDanmakuPublisher(replay_repo) if replay_repo else None
 
         # 是否为"本次新建的稿件"：决定成功上传后是否需要追加到合集。
         # 先看既有的 self.videos 是否已带 bvid —— 状态持久化恢复的稿件也属于"既有"，
@@ -298,12 +302,18 @@ class BiliWebApi:
             # refreshed is _KEEP_EXISTING -> 保持 self.videos 不变
         if stream_queue is None:
             for file in files:
-                status, info = self.upload_file(
-                    filepath=file.path,
-                    lines=kwargs.get('line', 'AUTO'),
-                    videos=self.videos,
-                    submit_api='web'
-                )
+                options = {}
+                if publisher and file.dm_file_id:
+                    try:
+                        document = read_ass(file.dm_file_id)
+                    except (OSError, ValueError) as error:
+                        logger.warning('无法读取待发布的回放弹幕 %s：%s', file.dm_file_id, error)
+                    else:
+                        options['stage_danmaku'] = partial(
+                            publisher.stage, self.cookies_path, document=document,
+                        )
+                status, info = self.upload_file(filepath=file.path, lines=kwargs.get('line', 'AUTO'),
+                                                videos=self.videos, submit_api='web', **options)
             # self.submit(submit_api='web', videos=self.videos)
                 
         else:
@@ -386,6 +396,7 @@ class BiliWebApi:
         lines='AUTO',
         videos: 'Data'=None,
         submit_api: Callable[[str], None] = None,
+        stage_danmaku: Callable[[str, str | None], Callable[[str], None]] = None,
     ):
         status, message = self.upload_stream(
             stream_queue=filepath,
@@ -394,6 +405,7 @@ class BiliWebApi:
             lines=lines,
             videos=videos,
             submit_api=submit_api,
+            stage_danmaku=stage_danmaku,
         )
         return status, message
 
@@ -405,6 +417,7 @@ class BiliWebApi:
         lines='AUTO',
         videos: 'Data'=None,
         submit_api: Callable[[str], None] = None,
+        stage_danmaku: Callable[[str, str | None], Callable[[str], None]] = None,
     ):
 
         logger.info(f"{file_name} 开始上传")
@@ -465,12 +478,18 @@ class BiliWebApi:
 
         if new_videos := self.get_remote_data(videos.bvid):
             videos = new_videos
+        bind_danmaku = stage_danmaku(video_part['filename'], videos.bvid) if stage_danmaku else None
         videos.append(video_part)  # 添加已经上传的视频
 
         ret = self.submit(submit_api=submit_api, videos=videos)
         logger.info(f"上传成功: {ret}")
         bvid = ret['data']['bvid']
         videos.bvid = bvid
+        if bind_danmaku:
+            try:
+                bind_danmaku(bvid)
+            except (OSError, ValueError) as error:
+                logger.error('稿件 %s 已提交，弹幕已暂存但绑定失败。可用 retry --bvid 补绑：%s', bvid, error)
         return True, bvid
 
     async def upos_stream(self, stream_queue, file_name, total_size, ret):
