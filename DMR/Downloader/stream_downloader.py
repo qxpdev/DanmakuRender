@@ -358,7 +358,13 @@ class StreamDownloadTask():
             else:
                 this_engine = 'streamlink'
 
-        if this_engine == 'ffmpeg':
+        if this_engine in ('ffmpeg_seamless', 'seamless'):
+            from .ffmpeg_seamless import FFmpegSeamlessDownloader
+            downloader_class = FFmpegSeamlessDownloader
+            if self.output_format != 'flv':
+                self.logger.warning('ffmpeg_seamless 只支持 FLV，录制格式由 %s 改为 flv。', self.output_format)
+                self.output_format = 'flv'
+        elif this_engine == 'ffmpeg':
             from .ffmpeg import FFmpegDownloader
             downloader_class = FFmpegDownloader
         elif this_engine == 'streamgears':
