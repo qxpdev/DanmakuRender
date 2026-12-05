@@ -22,7 +22,7 @@ jobs:
           ref: custom/douyu
           fetch-depth: 0
 
-      - name: Fast-forward the mirror and open a sync PR
+      - name: Fast-forward the mirror and merge the sync PR
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,13 +46,37 @@ jobs:
             exit 0
           fi
 
-          open_pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+          pulls_endpoint="repos/$GITHUB_REPOSITORY/pulls"
+          pr_number=$(gh api --method GET "$pulls_endpoint" \
             -f state=open -f base=custom/douyu -f "head=$GITHUB_REPOSITORY_OWNER:v5" \
-            --jq '.[0].html_url // empty')
-          if [[ -n "$open_pr" ]]; then
-            printf 'Existing sync PR: %s\n' "$open_pr"
-          else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base custom/douyu --head v5 \
-              --title 'Sync upstream v5 into custom/douyu' \
-              --body 'Merge upstream SmallPeaches/DanmakuRender v5 into custom/douyu using a merge commit. If conflicts appear, resolve them on an integration branch based on custom/douyu to keep v5 an upstream mirror.'
+            --jq '.[0].number // empty')
+          if [[ -z "$pr_number" ]]; then
+            pr_number=$(gh api --method POST "$pulls_endpoint" \
+              -f base=custom/douyu -f head=v5 \
+              -f title='Sync upstream v5 into custom/douyu' \
+              -f body='Automatically syncs SmallPeaches/DanmakuRender v5 using a merge commit. If conflicts appear, resolve them on an integration branch based on custom/douyu to keep v5 an upstream mirror.' \
+              --jq '.number')
           fi
+
+          pr_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr_number"
+          # GitHub computes mergeability asynchronously after a PR is created or updated.
+          for delay in 0 3 3 3 3 3; do
+            sleep "$delay"
+            mergeable=$(gh api "$pulls_endpoint/$pr_number" --jq '.mergeable | tostring')
+            if [[ "$mergeable" != null ]]; then
+              break
+            fi
+          done
+          if [[ "$mergeable" != true ]]; then
+            echo "::error::GitHub did not report a clean merge for $pr_url (mergeable=$mergeable). The PR remains open."
+            exit 1
+          fi
+
+          printf 'Merging %s at upstream head %s.\n' "$pr_url" "$upstream_commit"
+          merged=$(gh api --method PUT "$pulls_endpoint/$pr_number/merge" \
+            -f merge_method=merge -f "sha=$upstream_commit" --jq '.merged')
+          if [[ "$merged" != true ]]; then
+            echo "::error::GitHub did not merge $pr_url."
+            exit 1
+          fi
+          printf 'Automatically merged %s.\n' "$pr_url"
