@@ -1,0 +1,58 @@
+name: Sync upstream v5
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream-v5
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: custom/douyu
+          fetch-depth: 0
+
+      - name: Fast-forward the mirror and open a sync PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --no-tags https://github.com/SmallPeaches/DanmakuRender.git refs/heads/v5
+          upstream_commit=$(git rev-parse FETCH_HEAD)
+          mirror_commit=$(git rev-parse refs/remotes/origin/v5)
+          custom_commit=$(git rev-parse refs/remotes/origin/custom/douyu)
+
+          if ! git merge-base --is-ancestor "$mirror_commit" "$upstream_commit"; then
+            echo '::error::The fork v5 mirror cannot fast-forward to upstream. Inspect the mirror branch before retrying.'
+            exit 1
+          fi
+
+          if [[ "$mirror_commit" != "$upstream_commit" ]]; then
+            git push origin "$upstream_commit:refs/heads/v5"
+          fi
+
+          if git merge-base --is-ancestor "$upstream_commit" "$custom_commit"; then
+            echo 'custom/douyu already contains upstream v5.'
+            exit 0
+          fi
+
+          open_pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=custom/douyu -f "head=$GITHUB_REPOSITORY_OWNER:v5" \
+            --jq '.[0].html_url // empty')
+          if [[ -n "$open_pr" ]]; then
+            printf 'Existing sync PR: %s\n' "$open_pr"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base custom/douyu --head v5 \
+              --title 'Sync upstream v5 into custom/douyu' \
+              --body 'Merge upstream SmallPeaches/DanmakuRender v5 into custom/douyu using a merge commit. If conflicts appear, resolve them on an integration branch based on custom/douyu to keep v5 an upstream mirror.'
+          fi
